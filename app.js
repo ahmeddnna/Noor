@@ -7,6 +7,7 @@ const arNum = (v) => String(v).replace(/[0-9]/g, (d) => AR_DIGITS[Number(d)]);
 const BISMILLAH = 'بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ';
 const $ = (sel, el) => (el || document).querySelector(sel);
 const view = () => $('#view');
+const esc = (v) => String(v).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
 
 function store(key, val) {
     if (val === undefined) {
@@ -49,6 +50,7 @@ function fetchSurah(n, edition) {
 /* ---------- مشغل الصوت ---------- */
 const audio = new Audio();
 audio.preload = 'auto';
+let activeBlobUrl = '';
 let player = { queue: [], idx: -1, key: null, playing: false, gen: 0, onUpdate: null };
 
 function ayahUrl(folder, s, a) {
@@ -58,6 +60,7 @@ function ayahUrl(folder, s, a) {
 function playerStop() {
     player.gen++;
     audio.pause();
+    if (activeBlobUrl) { URL.revokeObjectURL(activeBlobUrl); activeBlobUrl = ''; }
     player = Object.assign(player, { queue: [], idx: -1, key: null, playing: false });
     notifyPlayer();
 }
@@ -66,12 +69,22 @@ function notifyPlayer() { if (player.onUpdate) player.onUpdate(); }
 async function playQueue(items) {
     const gen = ++player.gen;
     player.queue = items;
+    player.error = null;
     for (let i = 0; i < items.length; i++) {
         if (gen !== player.gen) return;
         player.idx = i; player.key = items[i].key; player.playing = true;
         notifyPlayer();
         try {
-            audio.src = items[i].url;
+            const item = items[i];
+            if (item.saved) {
+                const hit = await (await caches.open('noor-audio-v1')).match(item.url);
+                if (!hit) throw new Error('missing offline ayah');
+                const blob = await hit.blob();
+                if (gen !== player.gen) return;
+                if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl);
+                activeBlobUrl = URL.createObjectURL(blob);
+                audio.src = activeBlobUrl;
+            } else audio.src = item.url;
             await new Promise((res, rej) => {
                 const done = () => { audio.removeEventListener('ended', done); audio.removeEventListener('error', fail); res(); };
                 const fail = () => { audio.removeEventListener('ended', done); audio.removeEventListener('error', fail); rej(new Error('audio')); };
@@ -272,9 +285,9 @@ async function renderQuran() {
             ${quranState.surah !== 1 && quranState.surah !== 9 ? `<p class="bismillah">${BISMILLAH}</p>` : ''}
             <div class="mushaf">${ayahs.map((a) => `
                 <div class="ayah" data-ayah="${a.n}">
-                    <p class="ayah-text">${a.text}<span class="ayah-num"> ﴿${arNum(a.n)}﴾ </span></p>
+                    <p class="ayah-text">${esc(a.text)}<span class="ayah-num"> ﴿${arNum(a.n)}﴾ </span></p>
                     <div class="controls"><button class="mini" data-play-ayah="${a.n}">▶ استماع</button></div>
-                    ${quranState.tafsir && tafsirAyahs ? `<p class="tafsir">${(tafsirAyahs.find((t) => t.n === a.n) || {}).text || ''}</p>` : ''}
+                    ${quranState.tafsir && tafsirAyahs ? `<p class="tafsir">${esc((tafsirAyahs.find((t) => t.n === a.n) || {}).text || '')}</p>` : ''}
                 </div>`).join('')}</div>`;
         view().querySelectorAll('[data-play-ayah]').forEach((b) => b.onclick = () => {
             const n = Number(b.dataset.playAyah);
@@ -290,13 +303,21 @@ const OFFLINE_RECITERS = [
     { id: 'alafasy64', name: 'مشاري راشد العفاسي', folder: 'Alafasy_64kbps' },
     { id: 'muaiqly64', name: 'ماهر المعيقلي', folder: 'Maher_AlMuaiqly_64kbps' },
 ];
-let tahfeez = { surah: 112, from: 1, to: 4, repeat: 3, offlineReciter: 'alafasy64' };
+let tahfeez = { surah: 112, from: 1, to: 4, repeat: 3, offlineReciter: 'alafasy64', ...(store('noor-tahfeez') || {}) };
+const saveTahfeez = () => store('noor-tahfeez', tahfeez);
+const textUrl = (n) => `https://api.alquran.cloud/v1/surah/${n}/quran-uthmani`;
+function rangeItems(s, folder, saved = false) {
+    const items = [];
+    if (s.from === 1 && s.surah !== 1 && s.surah !== 9) items.push({ url: ayahUrl(folder, 1, 1), ayah: 0, saved });
+    for (let a = s.from; a <= s.to; a++) items.push({ url: ayahUrl(folder, s.surah, a), ayah: a, saved });
+    return items;
+}
 
 async function renderTahfeez() {
     const info = SURAHS.find((s) => s.n === tahfeez.surah) || SURAHS[0];
     tahfeez.from = Math.min(Math.max(1, tahfeez.from), info.ayahs);
     tahfeez.to = Math.min(Math.max(tahfeez.from, tahfeez.to), info.ayahs);
-    const off = OFFLINE_RECITERS.find((r) => r.id === tahfeez.offlineReciter);
+    const off = OFFLINE_RECITERS.find((r) => r.id === tahfeez.offlineReciter) || OFFLINE_RECITERS[0];
     const reciter = RECITERS.find((r) => r.id === settings.reciter) || RECITERS[0];
 
     view().innerHTML = `
@@ -324,30 +345,31 @@ async function renderTahfeez() {
         </section>
         <section class="section">
             <h2>تجهيز التحفيظ دون اتصال</h2>
-            <p class="meta">حمّل صوت سورة كاملة بقارئ واحد (لتوفير الحجم اخترنا قارئين فقط) لتعمل في التحفيظ بلا إنترنت:</p>
+            <p class="meta">اختر قارئاً واحفظ الآيات المحددة ونصها قبل قطع الإنترنت. ثم اضغط «شغّل المقطع المحفوظ» لتسمعه بنفس القارئ.</p>
             <div class="chips">${OFFLINE_RECITERS.map((r) => `<button class="chip ${r.id === tahfeez.offlineReciter ? 'sel' : ''}" data-offreciter="${r.id}">${r.name}</button>`).join('')}</div>
-            <div class="controls"><button class="btn" id="download-surah">⬇ تجهيز ${info.name.replace('سُورَةُ ', '')} (${off.name})</button></div>
-            <div id="dl-status" class="meta"></div>
+            <div class="controls"><button class="btn" id="download-surah">تجهيز الآيات المحددة</button><button class="btn" id="play-saved" disabled>شغّل المقطع المحفوظ</button></div>
+            <div id="dl-status" class="meta" role="status"></div>
         </section>
         <section class="section" id="tahfeez-text"></section>`;
 
+    saveTahfeez();
     const updateNote = () => {
-        $('#repeat-note').textContent = tahfeez.repeat === 1 ? 'سيُقرأ المقطع مرة واحدة ثم يتوقف.' : tahfeez.repeat === 2 ? 'سيُقرأ المقطع مرتان ثم يتوقف.' : `سيُقرأ المقطع ${arNum(tahfeez.repeat)} مرات ثم يتوقف.`;
+        $('#repeat-note').textContent = tahfeez.repeat === 1 ? 'سيُقرأ المقطع مرة واحدة ثم يتوقف.' : tahfeez.repeat === 2 ? 'سيُقرأ المقطع مرتين ثم يتوقف.' : `سيُقرأ المقطع ${arNum(tahfeez.repeat)} مرات ثم يتوقف.`;
         const count = tahfeez.repeat * (tahfeez.to - tahfeez.from + 1) + (tahfeez.from === 1 && tahfeez.surah !== 1 && tahfeez.surah !== 9 ? tahfeez.repeat : 0);
         $('#start-tahfeez').textContent = `▶ ابدأ التحفيظ (${arNum(count)} مقطعاً)`;
     };
     updateNote();
 
     $('#surah-toggle').onclick = () => { const l = $('#surah-list'); l.style.display = l.style.display === 'none' ? 'block' : 'none'; };
-    $('#surah-list').onclick = (e) => { const b = e.target.closest('[data-surah]'); if (b) { tahfeez.surah = Number(b.dataset.surah); tahfeez.from = 1; tahfeez.to = Math.min(info.ayahs, 7); playerStop(); renderTahfeez(); } };
-    $('#from').onchange = (e) => { tahfeez.from = Number(e.target.value); renderTahfeez(); };
-    $('#to').onchange = (e) => { tahfeez.to = Number(e.target.value); renderTahfeez(); };
+    $('#surah-list').onclick = (e) => { const b = e.target.closest('[data-surah]'); if (b) { tahfeez.surah = Number(b.dataset.surah); tahfeez.from = 1; tahfeez.to = Math.min(SURAHS.find((s) => s.n === tahfeez.surah).ayahs, 7); saveTahfeez(); playerStop(); renderTahfeez(); } };
+    $('#from').onchange = (e) => { tahfeez.from = Number(e.target.value); playerStop(); renderTahfeez(); };
+    $('#to').onchange = (e) => { tahfeez.to = Number(e.target.value); playerStop(); renderTahfeez(); };
     view().querySelectorAll('[data-repeat]').forEach((b) => b.onclick = () => {
-        tahfeez.repeat = Number(b.dataset.repeat);
+        playerStop(); tahfeez.repeat = Number(b.dataset.repeat); saveTahfeez();
         view().querySelectorAll('[data-repeat]').forEach((x) => { x.classList.toggle('sel', Number(x.dataset.repeat) === tahfeez.repeat); x.setAttribute('aria-checked', String(Number(x.dataset.repeat) === tahfeez.repeat)); });
         updateNote();
     });
-    view().querySelectorAll('[data-offreciter]').forEach((b) => b.onclick = () => { tahfeez.offlineReciter = b.dataset.offreciter; renderTahfeez(); });
+    view().querySelectorAll('[data-offreciter]').forEach((b) => b.onclick = () => { playerStop(); tahfeez.offlineReciter = b.dataset.offreciter; saveTahfeez(); renderTahfeez(); });
 
     $('#start-tahfeez').onclick = () => {
         if (player.playing) { playerStop(); return; }
@@ -366,39 +388,59 @@ async function renderTahfeez() {
         view().querySelectorAll('.ayah').forEach((el) => el.classList.toggle('active', m && Number(m[2]) === Number(el.dataset.ayah)));
     };
 
-    $('#download-surah').onclick = async (e) => {
-        const btn = e.target;
-        btn.disabled = true;
-        const st = $('#dl-status');
+    const btn = $('#download-surah');
+    const playSaved = $('#play-saved');
+    const st = $('#dl-status');
+    const passage = { ...tahfeez };
+    const tracks = rangeItems(passage, off.folder, true);
+    async function setDownloadState() {
         try {
             const cache = await caches.open('noor-audio-v1');
-            const total = info.ayahs + (tahfeez.surah !== 1 && tahfeez.surah !== 9 ? 1 : 0);
-            let done = 0;
-            const urls = [];
-            if (tahfeez.surah !== 1 && tahfeez.surah !== 9) urls.push(ayahUrl(off.folder, 1, 1));
-            for (let a = 1; a <= info.ayahs; a++) urls.push(ayahUrl(off.folder, tahfeez.surah, a));
-            for (const u of urls) {
-                if (!(await cache.match(u))) {
-                    const res = await fetch(u);
-                    if (res.ok) await cache.put(u, res);
-                }
-                done++;
-                st.textContent = `جارٍ التجهيز: ${arNum(done)} من ${arNum(total)}`;
+            const textStore = await caches.open('noor-data-v1');
+            const ok = await textStore.match(textUrl(passage.surah)) && (await Promise.all(tracks.map(t => cache.match(t.url)))).every(Boolean);
+            playSaved.disabled = !ok;
+            st.textContent = ok ? 'المقطع محفوظ على هذا الجهاز.' : 'هذا المقطع غير محفوظ بعد.';
+        } catch { st.textContent = 'التخزين غير متاح في هذا المتصفح.'; }
+    }
+    void setDownloadState();
+    playSaved.onclick = () => {
+        if (player.playing) { playerStop(); return; }
+        const items = Array.from({length: tahfeez.repeat}, (_, i) => tracks.map(t => ({...t, key: `r${i+1}-a${t.ayah}`}))).flat();
+        playQueue(items);
+    };
+    btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+            const cache = await caches.open('noor-audio-v1');
+            const textStore = await caches.open('noor-data-v1');
+            const uri = textUrl(passage.surah);
+            if (!(await textStore.match(uri))) {
+                const res = await fetch(uri);
+                if (!res.ok || !(await res.clone().json()).data?.ayahs?.length) throw new Error('text unavailable');
+                await textStore.put(uri, res);
             }
-            st.textContent = `تم، سورة ${info.name.replace('سُورَةُ ', '')} بصوت ${off.name} تعمل الآن دون اتصال.`;
-        } catch {
-            st.textContent = 'تعذر التجهيز كاملاً. تحقق من الاتصال وأعد المحاولة.';
-        }
-        btn.disabled = false;
+            for (const [i, t] of tracks.entries()) {
+                if (!(await cache.match(t.url))) {
+                    const res = await fetch(t.url);
+                    if (res.status !== 200 || !res.headers.get('content-type')?.startsWith('audio/')) throw new Error('audio unavailable');
+                    await cache.put(t.url, res);
+                }
+                st.textContent = `جارٍ التجهيز: ${arNum(i+1)} من ${arNum(tracks.length)}`;
+            }
+            await setDownloadState();
+        } catch { st.textContent = 'تعذر تجهيز المقطع كاملاً. تحقق من الاتصال وأعد المحاولة.'; }
+        finally { btn.disabled = false; }
     };
 
     try {
         const ayahs = await fetchSurah(tahfeez.surah, 'quran-uthmani');
+        if (!st.isConnected) return;
         $('#tahfeez-text').innerHTML = `
             ${tahfeez.surah !== 1 && tahfeez.surah !== 9 && tahfeez.from === 1 ? `<p class="bismillah">${BISMILLAH}</p>` : ''}
             <div class="mushaf">${ayahs.filter((a) => a.n >= tahfeez.from && a.n <= tahfeez.to).map((a) => `
-                <div class="ayah" data-ayah="${a.n}"><p class="ayah-text">${a.text}<span class="ayah-num"> ﴿${arNum(a.n)}﴾ </span></p></div>`).join('')}</div>`;
+                <div class="ayah" data-ayah="${a.n}"><p class="ayah-text">${esc(a.text)}<span class="ayah-num"> ﴿${arNum(a.n)}﴾ </span></p></div>`).join('')}</div>`;
     } catch {
+        if (!st.isConnected) return;
         $('#tahfeez-text').innerHTML = '<div class="error">تعذر تحميل النص. السور المفتوحة سابقاً تعمل دون اتصال.</div>';
     }
 }
